@@ -54,6 +54,32 @@ metrics:
     # refusing /pods (e.g. a node pool behind its control plane) loses only these and volume metrics.
     podSpecs: auto
 
+# Reuse existing monitoring.coreos.com CRDs; never installs CRDs or an Operator.
+# auto detects APIs during Helm install/upgrade. For offline GitOps use true.
+prometheus:
+  enabled: auto
+  collectionInterval: 30s
+  # Empty selectors select all monitors in all namespaces. Standard LabelSelectors.
+  serviceMonitorSelector: {}
+  podMonitorSelector: {}
+  probeSelector: {}
+  scrapeConfigSelector: {}
+  namespaceSelector: {}
+  # Empty: credentials may be referenced in any namespace (cluster-wide read access).
+  # Otherwise grant Secret/ConfigMap access through Roles only in these namespaces.
+  secretNamespaces: []
+  image:
+    repository: ghcr.io/open-telemetry/opentelemetry-operator/target-allocator
+    tag: "0.162.0"
+    digest: ""
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
 traces:
   enabled: true
 

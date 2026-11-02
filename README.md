@@ -190,7 +190,64 @@ It runs as a non-root user, reads no host files and keeps its export queues in a
 `emptyDir` (they survive a Collector restart, not a new pod). Its scheduling and
 budget are its own: `clusterState.nodeSelector`, `tolerations`, `affinity`,
 `priorityClassName`, `resources` and `memoryLimiter`. `clusterState.enabled: false`
-removes the Deployment, its ConfigMap, ServiceAccount and RBAC.
+removes cluster metrics/events; the Deployment and its RBAC remain if Prometheus
+discovery is enabled.
+
+### Prometheus Operator monitors (0.4.0, source chart)
+
+The source chart automatically scrapes existing `ServiceMonitor`, `PodMonitor`,
+`Probe` and `ScrapeConfig` resources when Helm detects any of their
+`monitoring.coreos.com` APIs. Install from `./charts/ezgh-obs-agent` for this feature;
+the published 0.3.2 chart does not include it. The chart does not install CRDs,
+Prometheus, or the OpenTelemetry Operator.
+
+An upstream OpenTelemetry Target Allocator sidecar discovers targets; the single
+cluster Collector scrapes them and forwards metrics through its existing EZGH
+export queue. Node agents do not scrape these targets. Standard monitor endpoint
+paths, intervals, selectors, target and metric relabeling, Secret-based
+credentials, and TLS configuration use the upstream Prometheus Operator generator.
+Prometheus job and instance identity is preserved, with the configured EZGH
+environment and cluster attached. A Probe also requires its configured prober
+(such as a blackbox exporter) to be running.
+
+By default all four resource types in all namespaces are selected. Narrow the
+selection with Kubernetes LabelSelectors:
+
+```yaml
+prometheus:
+  enabled: auto  # true for GitOps/offline Helm rendering; false to disable
+  serviceMonitorSelector:
+    matchLabels:
+      ezgh-scrape: "true"
+  podMonitorSelector:
+    matchLabels:
+      ezgh-scrape: "true"
+  namespaceSelector:
+    matchLabels:
+      ezgh-monitoring: enabled
+  # Optional: restrict credential reads to these existing namespaces.
+  secretNamespaces: [applications]
+```
+
+`probeSelector` and `scrapeConfigSelector` use the same LabelSelector format.
+`namespaceSelector` selects namespaces containing monitor resources; each monitor's
+own namespace/target selectors still determine which endpoints it scrapes.
+`collectionInterval` defaults to `30s` for allocator refresh and for monitors without
+an explicit scrape interval. Install CRDs before installing/upgrading this chart.
+If CRDs are added later, upgrade the Helm release; with explicit `enabled: true`,
+restart the cluster Deployment after adding new CRD types. An empty cluster without
+monitor CRDs keeps its existing behavior. `metrics.enabled: false` disables scraping.
+`clusterState.enabled: false` disables cluster metrics/events but retains this
+Deployment when Prometheus discovery is enabled.
+
+The allocator serves discovered configuration (including referenced credentials)
+only on `127.0.0.1` inside the cluster pod, without a Service. Monitor filesystem
+references such as `bearerTokenFile` and `tlsConfig.caFile` are rejected; use
+Secret/ConfigMap references instead. The singleton's ServiceAccount gains read-only
+monitor/discovery and Secret/ConfigMap access. `secretNamespaces` replaces
+cluster-wide Secret/ConfigMap permissions with Roles in those namespaces. Node
+agents gain no permissions. Queues survive a container restart, but not replacement
+of the cluster pod. Endpoints must be reachable from that pod.
 
 ### Agent self-telemetry
 
@@ -217,8 +274,8 @@ of compressed bytes. Events are one log record per event or repeat, usually far 
 than container logs. Turn cluster state off, or raise
 `clusterState.collectionInterval`, to send less.
 
-Arbitrary pod-label enrichment, Prometheus target discovery, control-plane metrics
-and automatic application instrumentation are not included.
+Arbitrary pod-label enrichment and automatic application instrumentation are not included.
+Control-plane endpoints can be scraped through existing monitor resources when accessible.
 
 ## Send application telemetry
 
@@ -260,7 +317,10 @@ All settings are in [values.yaml](charts/ezgh-obs-agent/values.yaml), with a str
 | `logs.maxLogSize` | Default `256KiB`, including recombined CRI records. Keep records small enough for the backend request limit. |
 | `metrics.collectionInterval` | Default `30s`. |
 | `metrics.kubelet.podSpecs` | `auto` (default), `true` or `false`: read pod specs from the kubelet's `/pods` for request/limit utilization and volume types. `auto` is on for Kubernetes 1.33+. See [Privileges](#privileges-and-delivery). |
-| `clusterState.enabled` | Default `true`: the cluster-state Deployment (cluster metrics and events). `false` removes it and its RBAC. |
+| `clusterState.enabled` | Default `true`: cluster metrics and events. `false` removes the Deployment and RBAC unless Prometheus discovery needs them. |
+| `prometheus.enabled` | `auto` (default), `true` or `false`; discover existing Prometheus Operator monitors. See above. |
+| `prometheus.collectionInterval`, `prometheus.resources`, `prometheus.image` | Discovery/default scrape interval and allocator sidecar budget/image. |
+| `prometheus.*Selector`, `prometheus.namespaceSelector`, `prometheus.secretNamespaces` | Monitor LabelSelectors, namespace LabelSelector and credential-read namespace scope. |
 | `clusterState.collectionInterval` | Default `30s`. |
 | `clusterState.resources`, `clusterState.memoryLimiter` | Its own budget; raise both for large clusters. |
 | `clusterState.nodeSelector`, `clusterState.tolerations`, `clusterState.affinity`, `clusterState.priorityClassName` | Where it runs. Linux selection is mandatory. |
@@ -308,7 +368,8 @@ The cluster-state Deployment's own ServiceAccount has cluster-wide `get`, `list`
 PersistentVolumeClaims, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs,
 CronJobs and HorizontalPodAutoscalers (when metrics are enabled), and on
 `events.k8s.io` Events (when logs are). The DaemonSet gains only `nodes/pods` (1.33+).
-Neither can read Secrets or ConfigMaps through the API.
+Without Prometheus discovery neither can read Secrets or ConfigMaps through the API.
+With it enabled only the singleton gains those reads, scoped by `prometheus.secretNamespaces`.
 
 File offsets and three independent export queues use persistent node storage with
 fsync. Telemetry is enqueued before exporter batching. Batches are bounded to
@@ -380,7 +441,7 @@ bun run lint
 bun run test
 bun run validate
 bun run test:integration
-bun run package                    # dist/ezgh-obs-agent-0.3.2.tgz
+bun run package                    # dist/ezgh-obs-agent-0.4.0.tgz
 ```
 
 Set `COLLECTOR_BIN` to use an existing binary. Offline validation substitutes
@@ -394,7 +455,8 @@ labels on datapoints, self-telemetry, forced-restart queue recovery, and the clu
 Collector's event transformation (with OTLP standing in for the Kubernetes API). It sends no
 telemetry to EZGH. CI additionally installs the chart in a disposable two-worker kind cluster
 (Kubernetes 1.34) and verifies node metrics, pod logs, traces, one series per pod, cluster
-state, events, self-telemetry, TLS export, and rolling restarts (`scripts/smoke-check.ts`
+state, events, self-telemetry, Prometheus ServiceMonitor/PodMonitor/ScrapeConfig discovery
+and metric relabeling using upstream CRDs, TLS export, and rolling restarts (`scripts/smoke-check.ts`
 reads the sink's output). `scripts/smoke.sh` refuses any context other than `kind-ezgh-obs-agent`.
 
 To release, increment `Chart.yaml`'s `version`, update the install examples, and

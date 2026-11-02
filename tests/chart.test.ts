@@ -335,3 +335,79 @@ describe("Helm installation contract", () => {
     expect(() => render(["--set", value])).toThrow();
   });
 });
+
+describe("Prometheus Operator discovery", () => {
+  const api = "monitoring.coreos.com/v1/ServiceMonitor";
+  const on = ["--api-versions", api];
+  const allocator = (docs: any[]) => {
+    const cm = docs.find((d) => d.kind === "ConfigMap" && d.data["targetallocator.yaml"]);
+    return cm ? Bun.YAML.parse(cm.data["targetallocator.yaml"]) as any : undefined;
+  };
+
+  test("auto-enables only when a monitor API is present", () => {
+    expect(allocator(render().documents)).toBeUndefined();
+    for (const kind of ["v1/ServiceMonitor", "v1/PodMonitor", "v1/Probe", "v1alpha1/ScrapeConfig"]) {
+      const { documents, config, clusterConfig } = render(["--api-versions", `monitoring.coreos.com/${kind}`]);
+      const ta = allocator(documents);
+      expect(ta.listen_addr).toBe("127.0.0.1:8080");
+      expect(ta.allow_insecure_auth_secrets).toBe(true);
+      expect(ta.prometheus_cr.deny_fs_access_through_sms).toBe(true);
+      expect(ta.prometheus_cr.service_monitor_selector).toEqual({});
+      expect(ta.prometheus_cr.pod_monitor_namespace_selector).toEqual({});
+      expect(ta.collector_namespace).toBe("ezgh-obs");
+      const deployments = documents.filter((d) => d.kind === "Deployment");
+      expect(deployments).toHaveLength(1);
+      const deployment = deployments[0];
+      expect(deployment.spec.replicas).toBe(1);
+      expect(deployment.spec.strategy.type).toBe("Recreate");
+      expect(ta.collector_selector.matchLabels).toEqual(deployment.spec.selector.matchLabels);
+      const sidecar = deployment.spec.template.spec.containers.find((c) => c.name === "target-allocator");
+      expect(sidecar.image).toBe("ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:0.162.0");
+      expect(sidecar.securityContext.readOnlyRootFilesystem).toBe(true);
+      expect(sidecar.env ?? []).not.toContainEqual(expect.objectContaining({ name: "EZGH_INGEST_KEY" }));
+      expect(config.receivers.prometheus).toBeUndefined();
+      expect(clusterConfig.receivers.prometheus.target_allocator).toEqual({
+        endpoint: "http://127.0.0.1:8080", interval: "30s", collector_id: "${env:POD_NAME}",
+      });
+      expect(clusterConfig.service.pipelines["metrics/prometheus"].receivers).toEqual(["prometheus"]);
+      expect(clusterConfig.service.pipelines["metrics/prometheus"].processors).toEqual([
+        "memory_limiter", "resource/ezgh", "transform/application", "transform/k8slabels",
+      ]);
+      // Discovery must never grant Secret access to node agents.
+      expect(agentRole(documents).rules.flatMap((r) => r.resources ?? [])).not.toContain("secrets");
+    }
+  });
+
+  test("explicit enable works without API discovery and independently of cluster state", () => {
+    const { documents, clusterConfig } = render(["--set", "prometheus.enabled=true,clusterState.enabled=false"]);
+    expect(allocator(documents)).toBeDefined();
+    expect(clusterConfig.receivers.k8s_cluster).toBeUndefined();
+    expect(clusterConfig.receivers.k8s_objects).toBeUndefined();
+    expect(clusterConfig.service.pipelines["metrics/prometheus"]).toBeDefined();
+    expect(clusterConfig.service.pipelines["metrics/cluster"]).toBeUndefined();
+    expect(clusterConfig.service.pipelines["logs/events"]).toBeUndefined();
+  });
+
+  test("disable and metrics toggle suppress allocator and its additional privileges", () => {
+    for (const settings of ["prometheus.enabled=false", "metrics.enabled=false"]) {
+      const { documents, clusterConfig } = render([...on, "--set", settings]);
+      expect(allocator(documents)).toBeUndefined();
+      expect(clusterConfig.receivers.prometheus).toBeUndefined();
+      expect(clusterRole(documents).rules.flatMap((r) => r.resources ?? [])).not.toContain("secrets");
+    }
+  });
+
+  test("passes Kubernetes selectors and scopes Secret permissions to selected namespaces", () => {
+    const { documents } = render([...on, "--set",
+      "prometheus.serviceMonitorSelector.matchLabels.team=payments,prometheus.namespaceSelector.matchLabels.scrape=yes,prometheus.secretNamespaces[0]=payments"]);
+    const ta = allocator(documents);
+    expect(ta.prometheus_cr.service_monitor_selector).toEqual({ matchLabels: { team: "payments" } });
+    expect(ta.prometheus_cr.service_monitor_namespace_selector).toEqual({ matchLabels: { scrape: "yes" } });
+    expect(ta.prometheus_cr.secret_namespaces).toEqual(["payments"]);
+    expect(clusterRole(documents).rules.flatMap((r) => r.resources ?? [])).not.toContain("secrets");
+    const role = documents.find((d) => d.kind === "Role" && d.metadata.namespace === "payments");
+    expect(role.rules).toEqual([{ apiGroups: [""], resources: ["secrets", "configmaps"], verbs: ["get", "list", "watch"] }]);
+    const binding = documents.find((d) => d.kind === "RoleBinding" && d.metadata.namespace === "payments");
+    expect(binding.subjects[0]).toMatchObject({ name: "ezgh-obs-agent-cluster", namespace: "ezgh-obs" });
+  });
+});

@@ -11,13 +11,18 @@ cleanup() {
   result=$?
   if [[ $result != 0 ]]; then
     kubectl -n ezgh-obs get pods -o wide || true
-    kubectl -n ezgh-obs logs -l app.kubernetes.io/instance=ezgh-obs-agent --tail=100 || true
+    kubectl -n ezgh-obs logs -l app.kubernetes.io/instance=ezgh-obs-agent --all-containers --tail=100 || true
     kubectl -n obs-test logs deployment/sink --tail=100 || true
   fi
   rm -rf "$scratch"
   exit "$result"
 }
 trap cleanup EXIT
+# Pin real upstream CRDs, without installing Prometheus or the OTel Operator.
+for crd in servicemonitors podmonitors probes scrapeconfigs; do
+  kubectl apply --server-side -f "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.94.1/example/prometheus-operator-crd/monitoring.coreos.com_${crd}.yaml"
+done
+kubectl wait --for=condition=Established --timeout=60s crd/servicemonitors.monitoring.coreos.com crd/podmonitors.monitoring.coreos.com crd/probes.monitoring.coreos.com crd/scrapeconfigs.monitoring.coreos.com
 kubectl create namespace ezgh-obs
 kubectl create namespace obs-test
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=sink.obs-test.svc' \
@@ -49,6 +54,12 @@ data:
         sampling_initial: 100000
         sampling_thereafter: 1
     service:
+      telemetry:
+        metrics:
+          readers:
+            - pull:
+                exporter:
+                  prometheus: {host: "0.0.0.0", port: 8888}
       pipelines:
         logs: {receivers: [otlp], exporters: [debug]}
         metrics: {receivers: [otlp], exporters: [debug]}
@@ -66,6 +77,7 @@ spec:
         - name: collector
           image: otel/opentelemetry-collector-contrib:${version}
           args: [--config=/config/config.yaml]
+          ports: [{name: metrics, containerPort: 8888}]
           volumeMounts:
             - {name: config, mountPath: /config, readOnly: true}
             - {name: tls, mountPath: /tls, readOnly: true}
@@ -113,11 +125,12 @@ spec:
             limits: {memory: 64Mi}
 EOF
 kubectl apply -f "$scratch/sink.yaml"
+kubectl apply -f tests/prometheus-monitors.yaml
 kubectl -n obs-test rollout status deployment/sink --timeout=180s
 helm upgrade --install ezgh-obs-agent charts/ezgh-obs-agent --namespace ezgh-obs \
   -f tests/values.yaml --set ezgh.endpoint=https://sink.obs-test.svc \
   --set metrics.kubelet.insecureSkipVerify=true --set metrics.collectionInterval=5s \
-  --set clusterState.collectionInterval=5s \
+  --set clusterState.collectionInterval=5s --set prometheus.collectionInterval=5s \
   --set 'logs.excludeNamespaces[0]=obs-test' --set otlp.internalTrafficPolicy=Local
 # Trust only the disposable sink CA for this test. Production uses the system CA bundle.
 for workload in daemonset/ezgh-obs-agent deployment/ezgh-obs-agent-cluster; do
@@ -182,7 +195,7 @@ for _ in $(seq 1 120); do
   if [[ -z "$(missing)" ]]; then
     # The full configs (k8s_attributes, file_log, k8s_cluster, k8s_objects, telemetry resource)
     # log no deprecation warnings.
-    deprecations=$(kubectl -n ezgh-obs logs -l app.kubernetes.io/instance=ezgh-obs-agent --tail=-1 --prefix \
+    deprecations=$(kubectl -n ezgh-obs logs -l app.kubernetes.io/instance=ezgh-obs-agent -c collector --tail=-1 --prefix \
       | grep '"level":"warn"' | grep -iE 'deprecated|legacy' || true)
     if [[ -n "$deprecations" ]]; then
       echo 'The agents logged deprecation warnings:' >&2
@@ -193,7 +206,7 @@ for _ in $(seq 1 120); do
     kubectl -n ezgh-obs rollout status daemonset/ezgh-obs-agent --timeout=180s
     kubectl -n ezgh-obs rollout restart deployment/ezgh-obs-agent-cluster
     kubectl -n ezgh-obs rollout status deployment/ezgh-obs-agent-cluster --timeout=180s
-    echo 'PASS: two agents, container logs, kubelet metrics, Kubernetes labels, cluster state, events, self-telemetry, application traces, workload service names, TLS export, no deprecation warnings, rolling restart'
+    echo 'PASS: two agents, container logs, kubelet metrics, Kubernetes labels, cluster state, events, self-telemetry, application traces, workload service names, Prometheus ServiceMonitor/PodMonitor/ScrapeConfig discovery and relabeling, TLS export, no deprecation warnings, rolling restart'
     exit 0
   fi
   sleep 2

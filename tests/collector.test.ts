@@ -447,3 +447,69 @@ test("cluster-state Collector: events become logs, metrics get Kubernetes labels
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+test("Prometheus scrapes retain job/instance and relabeled points through the EZGH pipeline", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ezgh-prometheus-test-"));
+  const children: ReturnType<typeof Bun.spawn>[] = [];
+  const fds: number[] = [];
+  try {
+    const [sinkPort, scrapePort, healthPort] = await Promise.all(Array.from({ length: 3 }, () => port()));
+    const output = join(dir, "received.json");
+    const sink = {
+      receivers: { otlp: { protocols: { http: { endpoint: `127.0.0.1:${sinkPort}` } } } },
+      exporters: { file: { path: output, flush_interval: "100ms" } },
+      service: {
+        telemetry: { metrics: { readers: [{ pull: { exporter: { prometheus: { host: "127.0.0.1", port: scrapePort } } } }] } },
+        pipelines: { metrics: { receivers: ["otlp"], exporters: ["file"] } },
+      },
+    };
+    const { clusterConfig: config } = render(["--set", "prometheus.enabled=true,clusterState.enabled=false"]);
+    // The real allocator/CRDs run in kind. Here a static job against the real sink's
+    // Prometheus endpoint isolates the receiver's conversion and the chart's pipeline.
+    config.receivers = { prometheus: { config: { scrape_configs: [{
+      job_name: "serviceMonitor/shop/payments/0", scrape_interval: "1s",
+      static_configs: [{ targets: [`127.0.0.1:${scrapePort}`] }],
+      metric_relabel_configs: [
+        { source_labels: ["__name__"], regex: "otelcol_process_uptime", action: "keep" },
+        { target_label: "team", replacement: "payments", action: "replace" },
+      ],
+    }] } } };
+    config.service.pipelines = { "metrics/prometheus": config.service.pipelines["metrics/prometheus"] };
+    config.service.telemetry.metrics = { level: "none" };
+    config.extensions.health_check.endpoint = `127.0.0.1:${healthPort}`;
+    config.extensions.file_storage.directory = join(dir, "storage");
+    config.extensions.file_storage.compaction.directory = join(dir, "compaction");
+    config.exporters["otlp_http/metrics"].endpoint = `http://127.0.0.1:${sinkPort}`;
+    for (const [name, c] of [["sink", sink], ["scraper", config]] as const) {
+      const path = join(dir, `${name}.yaml`);
+      await Bun.write(path, Bun.YAML.stringify(c));
+      const fd = openSync(join(dir, `${name}.log`), "a");
+      fds.push(fd);
+      children.push(Bun.spawn([binary, `--config=${path}`], { stdout: fd, stderr: fd, env: { ...process.env,
+        POD_NAME: "agent-cluster-abc", POD_NAMESPACE: "ezgh-obs", CLUSTER_NAME: "test-cluster",
+        EZGH_ENVIRONMENT: "test", EZGH_INGEST_KEY: "test-placeholder-not-a-credential" } }));
+    }
+    await eventually(async () => {
+      const records = (await Bun.file(output).text()).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const point = metricPoints(records).find((p) => p.name === "otelcol_process_uptime" && p.attributes.team === "payments");
+      expect(point).toBeDefined();
+      expect(point!.resource).toMatchObject({
+        "service.name": "serviceMonitor/shop/payments/0", "service.instance.id": `127.0.0.1:${scrapePort}`,
+        "k8s.cluster.name": "test-cluster", "ezgh.metadata.environment": "test",
+      });
+      expect(point!.attributes["k8s.cluster.name"]).toBe("test-cluster");
+    });
+    await expectNoDeprecations(join(dir, "scraper.log"));
+  } catch (error) {
+    for (const name of ["sink", "scraper"]) {
+      const file = Bun.file(join(dir, `${name}.log`));
+      if (await file.exists()) console.error((await file.text()).slice(-8000));
+    }
+    throw error;
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
+    await Promise.all(children.map((c) => c.exited));
+    fds.forEach(closeSync);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);

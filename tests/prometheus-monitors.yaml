@@ -1,0 +1,48 @@
+# Uses the real sink Collector's Prometheus endpoint; retain only uptime to avoid
+# feeding exporter/receiver traffic metrics back into themselves.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sink-metrics
+  namespace: obs-test
+  labels: {app: sink-metrics}
+spec:
+  selector: {app: sink}
+  ports: [{name: metrics, port: 8888, targetPort: 8888}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: {name: sink, namespace: obs-test}
+spec:
+  selector:
+    matchLabels: {app: sink-metrics}
+  endpoints:
+    - port: metrics
+      interval: 5s
+      metricRelabelings:
+        - {sourceLabels: [__name__], regex: otelcol_process_uptime, action: keep}
+        - {targetLabel: ezgh_smoke_monitor, replacement: service}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata: {name: sink, namespace: obs-test}
+spec:
+  selector:
+    matchLabels: {app: sink}
+  podMetricsEndpoints:
+    - port: metrics
+      interval: 5s
+      metricRelabelings:
+        - {sourceLabels: [__name__], regex: otelcol_process_uptime, action: keep}
+        - {targetLabel: ezgh_smoke_monitor, replacement: pod}
+---
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata: {name: sink, namespace: obs-test}
+spec:
+  staticConfigs:
+    - targets: [sink-metrics.obs-test.svc:8888]
+  scrapeInterval: 5s
+  metricRelabelings:
+    - {sourceLabels: [__name__], regex: otelcol_process_uptime, action: keep}
+    - {targetLabel: ezgh_smoke_monitor, replacement: config}

@@ -61,8 +61,33 @@ Since 0.3.0 (for EZGH's built-in Kubernetes dashboards, service-template
   the normal metrics pipeline once. The Prometheus pull endpoint on 8888 stays. The final flush at
   shutdown finds the receiver stopped, so the Collector exits 1 after a clean shutdown.
 
-No UI, application auto-instrumentation, arbitrary Prometheus discovery, control-plane metrics,
-new ingestion API, or production deployment is included.
+Since 0.4.0, `prometheus.enabled: auto` adds upstream Target Allocator 0.162.0
+alongside the singleton Collector if Helm detects ServiceMonitor, PodMonitor, Probe
+or ScrapeConfig APIs. Boolean overrides support GitOps and opt-out. No CRDs or
+Operator are installed. All monitor/namespace selectors default to `{}`; the
+allocator uses the upstream Prometheus Operator generator, then the Collector's
+Prometheus receiver pulls configs/assigned targets over loopback and scrapes them.
+One Recreate pod means one scraper per target, independent of node-agent count.
+The Deployment can run for scraping alone when `clusterState.enabled: false`.
+Prometheus metrics retain job/instance identity and use the existing environment,
+application, cluster-label processing and durable metrics exporter.
+
+The allocator binds only 127.0.0.1:8080. Inline auth/TLS material can therefore be
+served without adding transport certificates or a network Service. Arbitrary
+filesystem references are denied so monitors cannot read the Collector's token or
+ingest key. Read-only monitor/discovery/credential RBAC belongs only to the
+singleton. Secret watches default to all namespaces; `secretNamespaces` scopes
+watches and uses namespaced Roles for Secret/ConfigMap access. Config changes roll
+the pod through checksums. CRD additions require Helm upgrade, or pod restart when
+explicitly enabled. The pinned allocator checks CRD availability at startup and
+skips missing types. Real kind CI installs pinned upstream CRDs, scrapes a real
+Collector's endpoint through ServiceMonitor/PodMonitor/ScrapeConfig and checks
+metric relabeling. Local integration checks conversion, job/instance identity and
+EZGH metadata with real Collector processes. No throughput was re-measured;
+large monitor/target counts and singleton scrape capacity remain sizing questions.
+
+No UI, application auto-instrumentation, new ingestion API, or production deployment
+is included.
 The chart's source and packaged GitHub Release are public, and the same archive is
 published as a public OCI artifact at `oci://ghcr.io/ezgamehost/charts/ezgh-obs-agent`
 (the preferred install source); credentials are never stored in Helm values.

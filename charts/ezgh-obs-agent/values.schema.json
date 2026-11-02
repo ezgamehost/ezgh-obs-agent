@@ -22,7 +22,8 @@
     "affinity",
     "priorityClassName",
     "podAnnotations",
-    "terminationGracePeriodSeconds"
+    "terminationGracePeriodSeconds",
+    "prometheus"
   ],
   "properties": {
     "cluster": {
@@ -445,6 +446,95 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 600
+    },
+    "prometheus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "collectionInterval",
+        "serviceMonitorSelector",
+        "podMonitorSelector",
+        "probeSelector",
+        "scrapeConfigSelector",
+        "namespaceSelector",
+        "secretNamespaces",
+        "image",
+        "resources"
+      ],
+      "properties": {
+        "enabled": {
+          "enum": [
+            "auto",
+            true,
+            false
+          ]
+        },
+        "collectionInterval": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(ms|s|m)$"
+        },
+        "serviceMonitorSelector": {
+          "type": "object"
+        },
+        "podMonitorSelector": {
+          "type": "object"
+        },
+        "probeSelector": {
+          "type": "object"
+        },
+        "scrapeConfigSelector": {
+          "type": "object"
+        },
+        "namespaceSelector": {
+          "type": "object"
+        },
+        "secretNamespaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+          }
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repository",
+            "tag",
+            "digest",
+            "pullPolicy"
+          ],
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^(sha256:[a-f0-9]{64})?$"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        "resources": {
+          "type": "object"
+        }
+      }
     }
   },
   "$schema": "https://json-schema.org/draft-07/schema#"

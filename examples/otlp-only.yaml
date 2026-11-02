@@ -10,5 +10,7 @@ logs:
   collectContainerLogs: false
 metrics:
   collectKubeletMetrics: false
+prometheus:
+  enabled: false
 clusterState:
   enabled: false

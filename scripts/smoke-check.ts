@@ -43,6 +43,12 @@ export function missing(text: string): string[] {
   const { points, logs } = parse(text);
   const of = (metric: string) => points.filter((p) => p.metric === metric);
   const checks: [string, boolean][] = [
+    ...["service", "pod", "config"].map((kind): [string, boolean] => [
+      `Prometheus ${kind} monitor discovery and metric relabeling`,
+      of("otelcol_process_uptime").some((p) => p.attributes.ezgh_smoke_monitor === kind
+        && p.attributes["k8s.cluster.name"] === "test-cluster"
+        && p.resource["ezgh.metadata.environment"] === "test"),
+    ]),
     // Fix 1: two pods of one Deployment are two series, by the k8s.pod.name point attribute.
     ["two smoke-web pods as two k8s.pod.name series (kubelet)", new Set(of("k8s.pod.cpu.time")
       .filter((p) => p.attributes["k8s.deployment.name"] === "smoke-web").map((p) => p.attributes["k8s.pod.name"])).size >= 2],

@@ -23,6 +23,9 @@ spec:
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- if include "agent.prometheus" . }}
+        checksum/allocator: {{ include "agent.allocatorConfig" . | sha256sum }}
+        {{- end }}
         checksum/config: {{ include "agent.clusterConfig" . | sha256sum }}
     spec:
       serviceAccountName: {{ include "agent.clusterStateName" . }}
@@ -97,7 +100,33 @@ spec:
           volumeMounts:
             - {name: config, mountPath: /etc/otelcol, readOnly: true}
             - {name: storage, mountPath: /var/lib/ezgh-obs-agent}
+        {{- if include "agent.prometheus" . }}
+        - name: target-allocator
+          {{- if .Values.prometheus.image.digest }}
+          image: {{ printf "%s@%s" .Values.prometheus.image.repository .Values.prometheus.image.digest | quote }}
+          {{- else }}
+          image: {{ printf "%s:%s" .Values.prometheus.image.repository .Values.prometheus.image.tag | quote }}
+          {{- end }}
+          imagePullPolicy: {{ .Values.prometheus.image.pullPolicy }}
+          args: ["--config-file=/conf/targetallocator.yaml"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            {{- toYaml .Values.prometheus.resources | nindent 12 }}
+          volumeMounts:
+            - {name: allocator-config, mountPath: /conf, readOnly: true}
+        {{- end }}
       volumes:
+        {{- if include "agent.prometheus" . }}
+        - name: allocator-config
+          configMap:
+            name: {{ include "agent.clusterStateName" . }}-allocator
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "agent.clusterStateName" . }}

@@ -1,6 +1,7 @@
 {{- /* The cluster-state Deployment's Collector: one replica for the whole cluster. Cluster metrics
 (k8s_cluster) when metrics are enabled; Kubernetes events (k8s_objects) when logs are. */ -}}
 {{- define "agent.clusterConfig" -}}
+{{- $logs := and .Values.clusterState.enabled .Values.logs.enabled -}}
 extensions:
   health_check:
     endpoint: "0.0.0.0:13133"
@@ -13,6 +14,7 @@ receivers:
     protocols:
       http:
         endpoint: "127.0.0.1:4318"
+  {{- if .Values.clusterState.enabled }}
   k8s_cluster:
     auth_type: serviceAccount
     collection_interval: {{ .Values.clusterState.collectionInterval | quote }}
@@ -26,7 +28,15 @@ receivers:
       k8s.persistentvolumeclaim.storage.capacity: {enabled: true}
       k8s.persistentvolumeclaim.storage.request: {enabled: true}
   {{- end }}
-  {{- if .Values.logs.enabled }}
+  {{- if include "agent.prometheus" . }}
+  prometheus:
+    target_allocator:
+      endpoint: http://127.0.0.1:8080
+      interval: {{ .Values.prometheus.collectionInterval | quote }}
+      collector_id: "${env:POD_NAME}"
+  {{- end }}
+  {{- end }}
+  {{- if $logs }}
   k8s_objects:
     auth_type: serviceAccount
     objects:
@@ -51,7 +61,7 @@ processors:
       {{- end }}
   transform/application:
     error_mode: ignore
-    {{- if .Values.logs.enabled }}
+    {{- if $logs }}
     log_statements:
       {{- include "agent.serviceStatements" . | nindent 6 }}
       {{- include "agent.applicationStatements" . | nindent 6 }}
@@ -82,7 +92,7 @@ processors:
   {{- end }}
   {{- include "agent.k8sLabelsProcessor" . | nindent 2 }}
   {{- end }}
-  {{- if .Values.logs.enabled }}
+  {{- if $logs }}
   # events.k8s.io/v1 Event → log: the note as body, Warning → WARN and Normal → INFO, the reason,
   # type, object and count as attributes. The receiver already set k8s.namespace.name.
   transform/events:
@@ -117,7 +127,7 @@ processors:
 
 exporters:
   {{- $signals := list }}
-  {{- if .Values.logs.enabled }}{{ $signals = append $signals "logs" }}{{ end }}
+  {{- if $logs }}{{ $signals = append $signals "logs" }}{{ end }}
   {{- if .Values.metrics.enabled }}{{ $signals = append $signals "metrics" }}{{ end }}
   {{- include "agent.exporters" (dict "root" . "signals" $signals) | trim | nindent 2 }}
 
@@ -126,16 +136,25 @@ service:
   {{- include "agent.telemetry" (dict "root" . "instance" "cluster-state" "resource" dict) | nindent 2 }}
   pipelines:
     {{- if .Values.metrics.enabled }}
+    {{- if .Values.clusterState.enabled }}
     metrics/cluster:
       receivers: [k8s_cluster]
       processors: [memory_limiter{{ if .Values.kubernetesMetadata.enabled }}, k8s_attributes{{ end }}, resource/ezgh, transform/application, transform/k8slabels]
       exporters: [otlp_http/metrics]
+    {{- end }}
+    {{- if include "agent.prometheus" . }}
+    metrics/prometheus:
+      receivers: [prometheus]
+      # Preserve the monitor-generated Prometheus job/instance identity.
+      processors: [memory_limiter, resource/ezgh, transform/application, transform/k8slabels]
+      exporters: [otlp_http/metrics]
+    {{- end }}
     metrics/self:
       receivers: [otlp]
       processors: [memory_limiter, resource/ezgh, transform/application, transform/k8slabels]
       exporters: [otlp_http/metrics]
     {{- end }}
-    {{- if .Values.logs.enabled }}
+    {{- if $logs }}
     logs/events:
       receivers: [k8s_objects]
       processors: [memory_limiter, resource/ezgh, transform/events, transform/application]

@@ -6,6 +6,9 @@ import { render } from "../tests/helpers";
 const binary = process.env.COLLECTOR_BIN ?? ".tools/otelcol-contrib";
 const cases: string[][] = [
   [],
+  ["--set", "prometheus.enabled=true"],
+  ["--set", "prometheus.enabled=true,clusterState.enabled=false"],
+  ["--set", "prometheus.enabled=true,metrics.enabled=false"],
   ["--set", "logs.enabled=false,metrics.enabled=false"],
   ["--set", "metrics.enabled=false,traces.enabled=false"],
   ["--set", "logs.enabled=false,traces.enabled=false"],

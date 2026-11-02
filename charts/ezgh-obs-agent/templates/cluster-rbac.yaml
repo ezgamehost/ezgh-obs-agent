@@ -15,9 +15,9 @@ metadata:
   labels:
     {{- include "agent.clusterStateLabels" . | nindent 4 }}
 # Read-only. The objects k8s_cluster watches (and k8s_attributes uses to name pods' workloads),
-# and events. No Secrets, ConfigMaps or persistent volumes.
+# and events. Prometheus discovery adds monitor, discovery and credential reads below.
 rules:
-  {{- if .Values.metrics.enabled }}
+  {{- if and .Values.clusterState.enabled .Values.metrics.enabled }}
   - apiGroups: [""]
     resources: [namespaces, nodes, persistentvolumeclaims, pods, replicationcontrollers, resourcequotas, services]
     verbs: [get, list, watch]
@@ -31,10 +31,29 @@ rules:
     resources: [horizontalpodautoscalers]
     verbs: [get, list, watch]
   {{- end }}
-  {{- if .Values.logs.enabled }}
+  {{- if and .Values.clusterState.enabled .Values.logs.enabled }}
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [get, list, watch]
+  {{- end }}
+  {{- if include "agent.prometheus" . }}
+  - apiGroups: [monitoring.coreos.com]
+    resources: [servicemonitors, podmonitors, probes, scrapeconfigs]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [namespaces, nodes, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, watch]
+  {{- if not .Values.prometheus.secretNamespaces }}
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [get, list, watch]
+  {{- end }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -51,4 +70,37 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "agent.clusterStateName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
+
+{{- if include "agent.prometheus" . }}
+{{- range .Values.prometheus.secretNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "agent.clusterRoleName" $ }}-prometheus
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "agent.clusterStateLabels" $ | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "agent.clusterRoleName" $ }}-prometheus
+  namespace: {{ . | quote }}
+  labels:
+    {{- include "agent.clusterStateLabels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "agent.clusterRoleName" $ }}-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "agent.clusterStateName" $ }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
 {{- end }}

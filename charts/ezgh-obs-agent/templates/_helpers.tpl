@@ -154,7 +154,7 @@ true
 
 {{- /* Whether the cluster-state Deployment runs: it has cluster metrics or events to send. */ -}}
 {{- define "agent.clusterState" -}}
-{{- if and .Values.clusterState.enabled (or .Values.metrics.enabled .Values.logs.enabled) -}}
+{{- if or (include "agent.prometheus" .) (and .Values.clusterState.enabled (or .Values.metrics.enabled .Values.logs.enabled)) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -267,4 +267,18 @@ insecure_skip_verify: {{ .Values.metrics.kubelet.insecureSkipVerify }}
 ca_file: /etc/kubelet-ca/ca.crt
 {{- end }}
 collection_interval: {{ .Values.metrics.collectionInterval | quote }}
+{{- end -}}
+
+{{- /* Capability-based default, with an explicit GitOps override. */ -}}
+{{- define "agent.prometheus" -}}
+{{- $mode := toString .Values.prometheus.enabled -}}
+{{- $available := false -}}
+{{- range list "v1/ServiceMonitor" "v1/PodMonitor" "v1/Probe" "v1alpha1/ScrapeConfig" -}}
+{{- if $.Capabilities.APIVersions.Has (printf "monitoring.coreos.com/%s" .) -}}
+{{- $available = true -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.metrics.enabled (or (eq $mode "true") (and (eq $mode "auto") $available)) -}}
+true
+{{- end -}}
 {{- end -}}
