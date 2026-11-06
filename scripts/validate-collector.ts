@@ -22,6 +22,7 @@ const cases: string[][] = [
   ["--set", "metrics.kubelet.podSpecs=true", "--kube-version", "1.32.2"],
   ["--set", "logs.enabled=false"],
   ["--set", "metrics.enabled=false"],
+  ["--set", "auth.mode=podIdentity,auth.project=prj_abcdefghijkl,auth.existingSecret=,prometheus.enabled=true"],
 ];
 const dir = mkdtempSync(join(tmpdir(), "ezgh-collector-validate-"));
 try {

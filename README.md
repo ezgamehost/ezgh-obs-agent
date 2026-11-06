@@ -50,6 +50,31 @@ and `--version` with
 `./charts/ezgh-obs-agent`.
 See [production values](examples/production.yaml) and [OTLP-only values](examples/otlp-only.yaml).
 
+### Pod identity (0.5.0, source chart)
+
+On an EZGH Kubernetes cluster the agent can authenticate with pod identity instead of a
+Secret. Associate a Bot allowed **`obs.logs.ingest`**, **`obs.metrics.ingest`** and
+**`obs.traces.ingest`** in the destination project with the chart's ServiceAccounts in the
+release namespace: `ezgh-obs-agent` (the DaemonSet) and, unless cluster state and Prometheus
+discovery are both off, `ezgh-obs-agent-cluster` (both named after the release). Then install
+with:
+
+```sh
+  --set auth.mode=podIdentity \
+  --set auth.project=prj_… \
+```
+
+in place of `auth.existingSecret`. Each pod gets a `credentials-init` init container and a
+`credentials` sidecar (`busybox:1.37.0`, `credentials.image`). They read the ServiceAccount token
+the cluster injects (`EZGH_CONTAINER_AUTHORIZATION_TOKEN_FILE`), ask the node's pod identity
+agent (`EZGH_CONTAINER_CREDENTIALS_FULL_URI`) for an API key, and write it to
+`/var/run/ezgh-credentials/api-key`, a memory-backed volume. The sidecar refreshes the key every
+5 minutes, retrying every 5 seconds after a failure, and keeps the last key until then. The
+token is sent only to the pod identity agent's addresses (`169.254.170.23`,
+`[fd65:7a67:6800::23]`) or loopback, over `http`; any other URI is refused. The Collector reads the file
+on every change (`bearertokenauth`) and names `auth.project` in `x-ezgh-project`, which an API
+key requires. No Secret and no restart are needed for rotation.
+
 ## Collection and routing
 
 | Source | Default behavior |
@@ -307,8 +332,11 @@ All settings are in [values.yaml](charts/ezgh-obs-agent/values.yaml), with a str
 
 | Setting | Purpose |
 | --- | --- |
-| `cluster.name`, `ezgh.environment`, `auth.existingSecret` | Required installation inputs. |
+| `cluster.name`, `ezgh.environment` | Required installation inputs. |
+| `auth.mode` | `secret` (default): the ingest key from `auth.existingSecret`, which is then required. `podIdentity`: API keys from the cluster's pod identity agent; see [Pod identity](#pod-identity-050-source-chart). |
 | `auth.secretKey` | Secret entry, default `ingest-key`. |
+| `auth.project` | `podIdentity` only, required: the destination project's `prj_` ID. |
+| `credentials.image` | `podIdentity` only: the credentials containers' image, default `busybox:1.37.0`. |
 | `logs.enabled`, `metrics.enabled`, `traces.enabled` | Enable/disable entire signal pipelines. At least one must remain enabled. |
 | `logs.collectContainerLogs` | Disable file collection while continuing to receive OTLP logs. |
 | `metrics.collectKubeletMetrics` | Disable kubelet collection while continuing to receive OTLP metrics. Removes cluster RBAC and token mount. |
@@ -402,6 +430,8 @@ Inspect exporter queue size, enqueue/send failures and receiver refusals.
 | Symptom | Check |
 | --- | --- |
 | `CreateContainerConfigError` | The named Secret and its entry exist in the release namespace. |
+| Pods stuck in `Init` (`podIdentity`) | `kubectl logs <pod> -c credentials-init`: the ServiceAccount's pod identity association exists, and its Bot is active. |
+| Export `400` (`podIdentity`) | `auth.project` is the project's `prj_` ID. |
 | Kubelet certificate error | Configure the serving CA and matching endpoint; use the explicit verification opt-out only if intended. |
 | Kubelet `403` | Node webhook authorization and the generated `nodes/stats` binding. |
 | Export `401`/`403` | Key validity and all enabled signal permissions. These failures are not a durable holding mechanism; fix and restart after key rotation. |
@@ -410,7 +440,7 @@ Inspect exporter queue size, enqueue/send failures and receiver refusals.
 | Kubelet `/pods` `403`, no utilization or volume metrics | The kubelets don't accept `nodes/pods` (before 1.33, or KubeletFineGrainedAuthz off). Upgrade the node pool, or set `metrics.kubelet.podSpecs: false` to get volume metrics without types. |
 | No cluster state or events | The `-cluster` Deployment is running and its ClusterRole binding exists; `clusterState.enabled`. |
 
-After replacing the Secret token, restart the DaemonSet because the token is read
+In `secret` mode, after replacing the Secret token, restart the DaemonSet because the token is read
 from the environment at process startup:
 
 ```sh
@@ -441,7 +471,7 @@ bun run lint
 bun run test
 bun run validate
 bun run test:integration
-bun run package                    # dist/ezgh-obs-agent-0.4.0.tgz
+bun run package                    # dist/ezgh-obs-agent-0.5.0.tgz
 ```
 
 Set `COLLECTOR_BIN` to use an existing binary. Offline validation substitutes

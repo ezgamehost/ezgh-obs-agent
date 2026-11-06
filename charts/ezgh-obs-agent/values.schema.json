@@ -5,6 +5,7 @@
     "cluster",
     "ezgh",
     "auth",
+    "credentials",
     "image",
     "imagePullSecrets",
     "logs",
@@ -70,20 +71,92 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "mode",
+        "project",
         "existingSecret",
         "secretKey"
       ],
       "properties": {
+        "mode": {
+          "enum": [
+            "secret",
+            "podIdentity"
+          ]
+        },
+        "project": {
+          "type": "string"
+        },
         "existingSecret": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 253,
-          "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+          "maxLength": 253
         },
         "secretKey": {
           "type": "string",
           "minLength": 1,
           "pattern": "^[a-zA-Z0-9._-]+$"
+        }
+      },
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "secret"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "existingSecret": {
+            "minLength": 1,
+            "pattern": "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "project": {
+            "pattern": "^prj_[a-z0-9]{12}$"
+          }
+        }
+      }
+    },
+    "credentials": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "image"
+      ],
+      "properties": {
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repository",
+            "tag",
+            "digest",
+            "pullPolicy"
+          ],
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tag": {
+              "type": "string",
+              "minLength": 1
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^(sha256:[a-f0-9]{64})?$"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
         }
       }
     },

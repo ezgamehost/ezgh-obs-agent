@@ -196,8 +196,15 @@ file_storage:
 {{- range $signal := .signals }}
 otlp_http/{{ $signal }}:
   endpoint: {{ $root.Values.ezgh.endpoint | quote }}
+  {{- if eq $root.Values.auth.mode "podIdentity" }}
+  auth:
+    authenticator: bearertokenauth/ezgh
+  headers:
+    x-ezgh-project: {{ $root.Values.auth.project | quote }}
+  {{- else }}
   headers:
     authorization: "Bearer ${env:EZGH_INGEST_KEY}"
+  {{- end }}
   compression: gzip
   timeout: {{ $root.Values.export.timeout | quote }}
   retry_on_failure:
@@ -281,4 +288,44 @@ collection_interval: {{ .Values.metrics.collectionInterval | quote }}
 {{- if and .Values.metrics.enabled (or (eq $mode "true") (and (eq $mode "auto") $available)) -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{- /* podIdentity: the ConfigMap holding files/fetch-credentials.sh. */ -}}
+{{- define "agent.credentialsName" -}}
+{{- printf "%s-credentials" (include "agent.name" . | trunc 51 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- /* podIdentity: the init container (the key before the Collector starts) or, with .loop, the
+sidecar that refreshes it. .user matches the Collector's, so it can read the 0600 file. */ -}}
+{{- define "agent.credentialsContainer" -}}
+{{- $image := .root.Values.credentials.image -}}
+- name: {{ .loop | ternary "credentials" "credentials-init" }}
+  {{- if $image.digest }}
+  image: {{ printf "%s@%s" $image.repository $image.digest | quote }}
+  {{- else }}
+  image: {{ printf "%s:%s" $image.repository $image.tag | quote }}
+  {{- end }}
+  imagePullPolicy: {{ $image.pullPolicy }}
+  command: ["sh", "/etc/ezgh-credentials/fetch.sh", "/var/run/ezgh-credentials/api-key"{{ if .loop }}, "--loop"{{ end }}]
+  securityContext:
+    runAsUser: {{ .user }}
+    runAsGroup: {{ .user }}
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: [ALL]}
+  resources:
+    requests: {cpu: 5m, memory: 8Mi}
+    limits: {memory: 32Mi}
+  volumeMounts:
+    - {name: credentials-script, mountPath: /etc/ezgh-credentials, readOnly: true}
+    - {name: credentials, mountPath: /var/run/ezgh-credentials}
+{{- end -}}
+
+{{- define "agent.credentialsVolumes" -}}
+- name: credentials-script
+  configMap:
+    name: {{ include "agent.credentialsName" . }}
+# Memory-backed: the key never reaches the node's disk.
+- name: credentials
+  emptyDir: {medium: Memory, sizeLimit: 1Mi}
 {{- end -}}

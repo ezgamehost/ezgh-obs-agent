@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "bun";
 import { render } from "./helpers";
 
 // The DaemonSet's ClusterRole (the cluster-state Deployment has its own, suffixed -cluster).
@@ -409,5 +413,132 @@ describe("Prometheus Operator discovery", () => {
     expect(role.rules).toEqual([{ apiGroups: [""], resources: ["secrets", "configmaps"], verbs: ["get", "list", "watch"] }]);
     const binding = documents.find((d) => d.kind === "RoleBinding" && d.metadata.namespace === "payments");
     expect(binding.subjects[0]).toMatchObject({ name: "ezgh-obs-agent-cluster", namespace: "ezgh-obs" });
+  });
+});
+
+describe("Pod identity", () => {
+  const podIdentity = ["--set", "auth.mode=podIdentity,auth.project=prj_abcdefghijkl,auth.existingSecret="];
+  const credentialsFile = "/var/run/ezgh-credentials/api-key";
+
+  test("podIdentity mode mounts no Secret and authenticates from the credentials file", () => {
+    const { documents, config, clusterConfig } = render(podIdentity);
+    expect(JSON.stringify(documents)).not.toContain("secretKeyRef");
+    const pods = documents.filter((d) => d.kind === "DaemonSet" || d.kind === "Deployment").map((d) => d.spec.template.spec);
+    expect(pods).toHaveLength(2);
+    for (const pod of pods) {
+      const collector = pod.containers.find((c) => c.name === "collector");
+      expect(collector.env.map((e) => e.name)).not.toContain("EZGH_INGEST_KEY");
+      expect(collector.volumeMounts).toContainEqual({ name: "credentials", mountPath: "/var/run/ezgh-credentials", readOnly: true });
+      const init = pod.initContainers.find((c) => c.name === "credentials-init");
+      const sidecar = pod.containers.find((c) => c.name === "credentials");
+      for (const c of [init, sidecar]) {
+        expect(c.image).toBe("busybox:1.37.0");
+        expect(c.command.slice(0, 3)).toEqual(["sh", "/etc/ezgh-credentials/fetch.sh", credentialsFile]);
+        // The collector reads the file it writes: same user, no capabilities.
+        expect(c.securityContext.runAsUser).toBe(collector.securityContext.runAsUser);
+        expect(c.securityContext.readOnlyRootFilesystem).toBe(true);
+        expect(c.securityContext.capabilities.drop).toEqual(["ALL"]);
+      }
+      expect(init.command).toHaveLength(3);
+      expect(sidecar.command[3]).toBe("--loop");
+      expect(pod.volumes).toContainEqual({ name: "credentials", emptyDir: { medium: "Memory", sizeLimit: "1Mi" } });
+    }
+    for (const c of [config, clusterConfig]) {
+      expect(c.extensions["bearertokenauth/ezgh"]).toEqual({ filename: credentialsFile });
+      expect(c.service.extensions).toContain("bearertokenauth/ezgh");
+      const exporters = Object.entries(c.exporters).filter(([name]) => name.startsWith("otlp_http/"));
+      expect(exporters.length).toBeGreaterThan(0);
+      for (const [, exporter] of exporters as any) {
+        expect(exporter.auth).toEqual({ authenticator: "bearertokenauth/ezgh" });
+        // obs-ingest takes an API key's project from this header.
+        expect(exporter.headers).toEqual({ "x-ezgh-project": "prj_abcdefghijkl" });
+      }
+    }
+    const script = documents.find((d) => d.kind === "ConfigMap" && d.metadata.name === "ezgh-obs-agent-credentials");
+    expect(script.data["fetch.sh"]).toContain("169.254.170.23");
+  });
+
+  test("secret mode renders as before", () => {
+    const { documents, config, clusterConfig } = render();
+    expect(documents.some((d) => d.metadata.name.endsWith("-credentials"))).toBe(false);
+    for (const d of documents.filter((d) => d.kind === "DaemonSet" || d.kind === "Deployment")) {
+      expect(d.spec.template.spec.initContainers).toBeUndefined();
+      expect(d.spec.template.spec.containers.map((c) => c.name)).not.toContain("credentials");
+    }
+    for (const c of [config, clusterConfig]) {
+      expect(c.extensions["bearertokenauth/ezgh"]).toBeUndefined();
+      expect(c.service.extensions).toEqual(["health_check", "file_storage"]);
+    }
+  });
+
+  test("podIdentity needs no existingSecret; secret mode still does", () => {
+    expect(() => render(podIdentity)).not.toThrow();
+    expect(() => render(["--set", "auth.existingSecret="])).toThrow();
+    expect(() => render(["--set", "auth.mode=secret,auth.existingSecret=Bad_Name"])).toThrow();
+    expect(() => render(["--set", "auth.mode=instance"])).toThrow();
+    expect(() => render(["--set", "auth.mode=podIdentity,auth.project="])).toThrow();
+    expect(() => render(["--set", "auth.mode=podIdentity,auth.project=project-1"])).toThrow();
+  });
+
+  // The script, run by the local sh with a stand-in wget that records its arguments.
+  describe("credentials script", () => {
+    const key = `ezgh_${"a1B2".repeat(10)}`;
+    function run(uri: string, answer = `{"apiKey": "${key}", "expiresAt": "2026-11-06T12:00:00.000Z", "bot": "bot_x"}`, token = "token-1") {
+      const dir = mkdtempSync(join(tmpdir(), "ezgh-credentials-"));
+      const script = render(podIdentity).documents.find((d) => d.metadata?.name === "ezgh-obs-agent-credentials").data["fetch.sh"];
+      writeFileSync(join(dir, "fetch.sh"), script);
+      writeFileSync(join(dir, "token"), `${token}\n`);
+      writeFileSync(join(dir, "answer"), answer);
+      // A function, not a file on PATH: macOS may stall executing a freshly written file.
+      const result = spawnSync(["sh", "-c", `wget() { printf '%s\\n' "$@" > "${dir}/args"; cat "${dir}/answer"; }; . "${dir}/fetch.sh"`,
+        "sh", join(dir, "api-key")], { env: { PATH: process.env.PATH, EZGH_CONTAINER_CREDENTIALS_FULL_URI: uri,
+        EZGH_CONTAINER_AUTHORIZATION_TOKEN_FILE: join(dir, "token") } });
+      const read = (f: string) => existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : null;
+      const out = { exitCode: result.exitCode, key: read("api-key"), args: read("args") };
+      rmSync(dir, { recursive: true, force: true });
+      return out;
+    }
+
+    test.each([
+      "http://169.254.170.23/v1/credentials",
+      "http://169.254.170.23:80/v1/credentials",
+      "http://[fd65:7a67:6800::23]/v1/credentials",
+      "http://[fd65:7a67:6800::23]:8080/v1/credentials",
+      "http://127.0.0.1:9000/creds",
+      "http://localhost/creds",
+      "http://[::1]:9000/creds",
+    ])("fetches from %s with the token", (uri) => {
+      const { exitCode, key: written, args } = run(uri);
+      expect(exitCode).toBe(0);
+      expect(written).toBe(key);
+      expect(args).toContain("Authorization: Bearer token-1\n");
+      expect(args).toContain(`${uri}\n`);
+    });
+
+    test.each([
+      "https://169.254.170.23/v1/credentials",
+      "http://169.254.170.23.example.com/",
+      "http://169.254.170.23@example.com/",
+      "http://example.com/v1/credentials",
+      "http://127.0.0.1.nip.io/",
+      "http://localhost:80@example.com/",
+      "http://[fd65:7a67:6800::24]/",
+      "http://169.254.170.24/",
+      "http://169.254.170.23:/",
+      "",
+    ])("refuses %s before any request", (uri) => {
+      const { exitCode, key: written, args } = run(uri);
+      expect(exitCode).not.toBe(0);
+      expect(args).toBeNull();
+      expect(written).toBeNull();
+    });
+
+    test("an answer without a valid key writes nothing", () => {
+      for (const answer of ['{"apiKey": "ezgh_short"}', "not json", '{"error": {"code": "forbidden"}}']) {
+        const result = run("http://169.254.170.23/v1/credentials", answer);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.key).toBeNull();
+      }
+    });
   });
 });

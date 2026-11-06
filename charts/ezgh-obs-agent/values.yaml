@@ -9,10 +9,24 @@ ezgh:
   environment: ""
   endpoint: https://obs-ingest.ezghcloud.com
 
-# Create this Secret separately in the release namespace. Never put a token in values.
 auth:
+  # secret: the ingest key from existingSecret. podIdentity: an API key from the cluster's pod
+  # identity agent, for this release's ServiceAccounts (README "Pod identity"); no Secret.
+  mode: secret
+  # podIdentity mode: the project (prj_…) to send to. An API key names its project on each request.
+  project: ""
+  # secret mode: create this Secret separately in the release namespace. Never put a token in values.
   existingSecret: ""
   secretKey: ingest-key
+
+# podIdentity mode: the init container and sidecar that fetch the API key and refresh it every 5 minutes.
+credentials:
+  image:
+    repository: busybox
+    tag: "1.37.0"
+    # Optional sha256: digest takes precedence over tag.
+    digest: ""
+    pullPolicy: IfNotPresent
 
 image:
   repository: otel/opentelemetry-collector-contrib

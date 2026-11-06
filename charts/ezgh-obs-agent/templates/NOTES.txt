@@ -17,6 +17,13 @@ Check node coverage and export errors:
 Readiness confirms process health, not successful ingestion. Confirm new records in the
 {{ .Values.ezgh.environment }} dataset. Traces require instrumented applications.
 
+{{ if eq .Values.auth.mode "podIdentity" -}}
+API keys come from the cluster's pod identity agent for ServiceAccounts
+{{ .Release.Namespace }}/{{ include "agent.name" . }}{{ if include "agent.clusterState" . }} and {{ .Release.Namespace }}/{{ include "agent.clusterStateName" . }}{{ end }}, refreshed every 5 minutes.
+If pods stay in Init, check those associations and the credentials-init logs.
+
+Uninstall retains node-local queue/checkpoint directories.
+{{- else -}}
 After rotating Secret {{ .Values.auth.existingSecret }}:
   kubectl -n {{ .Release.Namespace }} rollout restart daemonset/{{ .Release.Name }}
   {{- if include "agent.clusterState" . }}
@@ -24,3 +31,4 @@ After rotating Secret {{ .Values.auth.existingSecret }}:
   {{- end }}
 
 Uninstall retains the existing Secret and node-local queue/checkpoint directories.
+{{- end }}

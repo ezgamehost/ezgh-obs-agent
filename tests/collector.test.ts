@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, openSync, closeSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, openSync, closeSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -510,6 +510,62 @@ test("Prometheus scrapes retain job/instance and relabeled points through the EZ
     for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
     await Promise.all(children.map((c) => c.exited));
     fds.forEach(closeSync);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
+test("bearertokenauth re-reads a replaced token file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ezgh-bearer-test-"));
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let fd: number | undefined;
+  let receiver: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const seen: (string | null)[] = [];
+    receiver = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      seen.push(request.headers.get("authorization"));
+      return new Response(null, { status: 200 });
+    } });
+    const [otlpPort, healthPort] = await Promise.all([port(), port()]);
+    const tokenFile = join(dir, "api-key");
+    // The credentials script's write: a temp file renamed over the old one.
+    const replace = (value: string) => { writeFileSync(`${tokenFile}.tmp`, value); renameSync(`${tokenFile}.tmp`, tokenFile); };
+    replace("first-key");
+    const { config: rendered } = render(["--set", "auth.mode=podIdentity,auth.project=prj_abcdefghijkl,auth.existingSecret="]);
+    const exporter = rendered.exporters["otlp_http/logs"];
+    exporter.endpoint = `http://127.0.0.1:${receiver.port}`;
+    delete exporter.sending_queue.storage;
+    const config = {
+      extensions: { "bearertokenauth/ezgh": { ...rendered.extensions["bearertokenauth/ezgh"], filename: tokenFile },
+        health_check: { endpoint: `127.0.0.1:${healthPort}` } },
+      receivers: { otlp: { protocols: { http: { endpoint: `127.0.0.1:${otlpPort}` } } } },
+      exporters: { "otlp_http/logs": exporter },
+      service: { extensions: ["health_check", "bearertokenauth/ezgh"], telemetry: { metrics: { level: "none" } },
+        pipelines: { logs: { receivers: ["otlp"], exporters: ["otlp_http/logs"] } } },
+    };
+    const path = join(dir, "collector.yaml");
+    await Bun.write(path, Bun.YAML.stringify(config));
+    fd = openSync(join(dir, "collector.log"), "a");
+    child = Bun.spawn([binary, `--config=${path}`], { stdout: fd, stderr: fd });
+    await eventually(async () => expect((await fetch(`http://127.0.0.1:${healthPort}`)).status).toBe(200));
+    const send = (marker: string) => fetch(`http://127.0.0.1:${otlpPort}/v1/logs`, { method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ resourceLogs: [{ scopeLogs: [{ logRecords: [{ body: { stringValue: marker } }] }] }] }) });
+    await send("one");
+    await eventually(async () => expect(seen).toContain("Bearer first-key"));
+    replace("second-key");
+    await eventually(async () => {
+      await send("two");
+      expect(seen).toContain("Bearer second-key");
+    });
+  } catch (error) {
+    const file = Bun.file(join(dir, "collector.log"));
+    if (await file.exists()) console.error((await file.text()).slice(-8000));
+    throw error;
+  } finally {
+    if (child && child.exitCode === null) child.kill("SIGKILL");
+    await child?.exited;
+    receiver?.stop(true);
+    if (fd !== undefined) closeSync(fd);
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);

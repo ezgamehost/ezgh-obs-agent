@@ -86,6 +86,23 @@ metric relabeling. Local integration checks conversion, job/instance identity an
 EZGH metadata with real Collector processes. No throughput was re-measured;
 large monitor/target counts and singleton scrape capacity remain sizing questions.
 
+Since 0.5.0, `auth.mode: podIdentity` (default `secret`, which renders exactly as 0.4.0)
+authenticates on EZGH Kubernetes with the cluster's pod identity instead of a Secret
+(service-template `docs/superpowers/plans/2026-11-05-kubernetes-platform.md`, Task 16). Keys last
+an hour, so an init container alone isn't enough: an init container (the key exists before the
+Collector starts) and a `credentials` sidecar run one ConfigMap script on `busybox:1.37.0`. It reads
+the injected token file afresh each time, refuses any `EZGH_CONTAINER_CREDENTIALS_FULL_URI` that
+isn't `http` to `169.254.170.23`, `[fd65:7a67:6800::23]` or loopback (the token never leaves the
+node), `GET`s it with `Authorization: Bearer <token>`, takes `apiKey` (`ezgh_` + 40 base62) from
+`{apiKey, expiresAt, bot}`, and writes the key by temp file and rename into a memory-backed
+emptyDir; every 300 s, 5 s after a failure, keeping the old file. The script runs as the
+Collector's user so the 0600 file is readable without capabilities. Each `otlp_http` exporter uses
+`bearertokenauth/ezgh` (`filename`), which re-reads a replaced file (a real-Collector test pins
+this), and sends `auth.project` as `x-ezgh-project`, which obs-ingest requires with an API key
+(obs-stack `2026-11-01-api-key-ingest-design.md`). The schema requires `auth.existingSecret` only
+in `secret` mode and `auth.project` only in `podIdentity` mode. Inert until the cluster's pod
+identity webhook and agent exist; not yet exercised against them.
+
 No UI, application auto-instrumentation, new ingestion API, or production deployment
 is included.
 The chart's source and packaged GitHub Release are public, and the same archive is

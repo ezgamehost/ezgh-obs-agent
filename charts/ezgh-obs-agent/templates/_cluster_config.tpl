@@ -6,6 +6,10 @@ extensions:
   health_check:
     endpoint: "0.0.0.0:13133"
   {{- include "agent.fileStorage" . | nindent 2 }}
+  {{- if eq .Values.auth.mode "podIdentity" }}
+  bearertokenauth/ezgh:
+    filename: /var/run/ezgh-credentials/api-key
+  {{- end }}
 
 receivers:
   {{- if .Values.metrics.enabled }}
@@ -132,7 +136,7 @@ exporters:
   {{- include "agent.exporters" (dict "root" . "signals" $signals) | trim | nindent 2 }}
 
 service:
-  extensions: [health_check, file_storage]
+  extensions: [health_check, file_storage{{ if eq .Values.auth.mode "podIdentity" }}, bearertokenauth/ezgh{{ end }}]
   {{- include "agent.telemetry" (dict "root" . "instance" "cluster-state" "resource" dict) | nindent 2 }}
   pipelines:
     {{- if .Values.metrics.enabled }}

@@ -27,6 +27,9 @@ spec:
         checksum/allocator: {{ include "agent.allocatorConfig" . | sha256sum }}
         {{- end }}
         checksum/config: {{ include "agent.clusterConfig" . | sha256sum }}
+        {{- if eq .Values.auth.mode "podIdentity" }}
+        checksum/credentials: {{ .Files.Get "files/fetch-credentials.sh" | sha256sum }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "agent.clusterStateName" . }}
       automountServiceAccountToken: true
@@ -50,6 +53,10 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if eq .Values.auth.mode "podIdentity" }}
+      initContainers:
+        {{- include "agent.credentialsContainer" (dict "root" . "user" 10001 "loop" false) | nindent 8 }}
+      {{- end }}
       containers:
         - name: collector
           {{- if .Values.image.digest }}
@@ -69,11 +76,13 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           env:
+            {{- if ne .Values.auth.mode "podIdentity" }}
             - name: EZGH_INGEST_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret | quote }}
                   key: {{ .Values.auth.secretKey | quote }}
+            {{- end }}
             - {name: EZGH_ENVIRONMENT, value: {{ .Values.ezgh.environment | quote }}}
             - {name: CLUSTER_NAME, value: {{ .Values.cluster.name | quote }}}
             - {name: CLUSTER_UID, value: {{ .Values.cluster.uid | quote }}}
@@ -100,6 +109,9 @@ spec:
           volumeMounts:
             - {name: config, mountPath: /etc/otelcol, readOnly: true}
             - {name: storage, mountPath: /var/lib/ezgh-obs-agent}
+            {{- if eq .Values.auth.mode "podIdentity" }}
+            - {name: credentials, mountPath: /var/run/ezgh-credentials, readOnly: true}
+            {{- end }}
         {{- if include "agent.prometheus" . }}
         - name: target-allocator
           {{- if .Values.prometheus.image.digest }}
@@ -121,7 +133,13 @@ spec:
           volumeMounts:
             - {name: allocator-config, mountPath: /conf, readOnly: true}
         {{- end }}
+        {{- if eq .Values.auth.mode "podIdentity" }}
+        {{- include "agent.credentialsContainer" (dict "root" . "user" 10001 "loop" true) | nindent 8 }}
+        {{- end }}
       volumes:
+        {{- if eq .Values.auth.mode "podIdentity" }}
+        {{- include "agent.credentialsVolumes" . | nindent 8 }}
+        {{- end }}
         {{- if include "agent.prometheus" . }}
         - name: allocator-config
           configMap:

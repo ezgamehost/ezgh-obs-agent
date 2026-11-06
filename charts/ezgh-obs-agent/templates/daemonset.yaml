@@ -21,6 +21,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
         checksum/config: {{ include "agent.config" . | sha256sum }}
+        {{- if eq .Values.auth.mode "podIdentity" }}
+        checksum/credentials: {{ .Files.Get "files/fetch-credentials.sh" | sha256sum }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "agent.name" . }}
       automountServiceAccountToken: {{ include "agent.apiAccess" . | eq "true" }}
@@ -44,6 +47,10 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if eq .Values.auth.mode "podIdentity" }}
+      initContainers:
+        {{- include "agent.credentialsContainer" (dict "root" . "user" 0 "loop" false) | nindent 8 }}
+      {{- end }}
       containers:
         - name: collector
           {{- if .Values.image.digest }}
@@ -61,11 +68,13 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           env:
+            {{- if ne .Values.auth.mode "podIdentity" }}
             - name: EZGH_INGEST_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret | quote }}
                   key: {{ .Values.auth.secretKey | quote }}
+            {{- end }}
             - {name: EZGH_ENVIRONMENT, value: {{ .Values.ezgh.environment | quote }}}
             - {name: CLUSTER_NAME, value: {{ .Values.cluster.name | quote }}}
             - {name: CLUSTER_UID, value: {{ .Values.cluster.uid | quote }}}
@@ -98,13 +107,22 @@ spec:
           volumeMounts:
             - {name: config, mountPath: /etc/otelcol, readOnly: true}
             - {name: storage, mountPath: /var/lib/ezgh-obs-agent}
+            {{- if eq .Values.auth.mode "podIdentity" }}
+            - {name: credentials, mountPath: /var/run/ezgh-credentials, readOnly: true}
+            {{- end }}
             {{- if and .Values.logs.enabled .Values.logs.collectContainerLogs }}
             - {name: pod-logs, mountPath: /var/log/pods, readOnly: true}
             {{- end }}
             {{- if and .Values.metrics.enabled .Values.metrics.collectKubeletMetrics .Values.metrics.kubelet.caConfigMap }}
             - {name: kubelet-ca, mountPath: /etc/kubelet-ca, readOnly: true}
             {{- end }}
+        {{- if eq .Values.auth.mode "podIdentity" }}
+        {{- include "agent.credentialsContainer" (dict "root" . "user" 0 "loop" true) | nindent 8 }}
+        {{- end }}
       volumes:
+        {{- if eq .Values.auth.mode "podIdentity" }}
+        {{- include "agent.credentialsVolumes" . | nindent 8 }}
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "agent.name" . }}
