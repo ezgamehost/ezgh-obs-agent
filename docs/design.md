@@ -92,8 +92,10 @@ authenticates on EZGH Kubernetes with the cluster's pod identity instead of a Se
 an hour, so an init container alone isn't enough: an init container (the key exists before the
 Collector starts) and a `credentials` sidecar run one ConfigMap script on `busybox:1.37.0`. It reads
 the injected token file afresh each time, refuses any `EZGH_CONTAINER_CREDENTIALS_FULL_URI` that
-isn't `http` to `169.254.170.23`, `[fd65:7a67:6800::23]` or loopback (the token never leaves the
-node), `GET`s it with `Authorization: Bearer <token>`, takes `apiKey` (`ezgh_` + 40 base62) from
+isn't `http` to `169.254.170.23`, `[fd65:7a67:6800::23]` or `127.0.0.1` (the token never leaves the
+node), `GET`s it with `Authorization: Bearer <token>` as HTTP/1.0 written by the `printf` builtin into
+busybox `nc -w 10` (the 24-hour token never appears in any process's argv, and no redirect is
+followed), requires a `200` status line, takes `apiKey` (`ezgh_` + 40 base62) from
 `{apiKey, expiresAt, bot}`, and writes the key by temp file and rename into a memory-backed
 emptyDir; every 300 s, 5 s after a failure, keeping the old file. The script runs as the
 Collector's user so the 0600 file is readable without capabilities. Each `otlp_http` exporter uses

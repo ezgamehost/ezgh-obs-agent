@@ -71,7 +71,8 @@ agent (`EZGH_CONTAINER_CREDENTIALS_FULL_URI`) for an API key, and write it to
 `/var/run/ezgh-credentials/api-key`, a memory-backed volume. The sidecar refreshes the key every
 5 minutes, retrying every 5 seconds after a failure, and keeps the last key until then. The
 token is sent only to the pod identity agent's addresses (`169.254.170.23`,
-`[fd65:7a67:6800::23]`) or loopback, over `http`; any other URI is refused. The Collector reads the file
+`[fd65:7a67:6800::23]`) or `127.0.0.1`, over `http`, and never on a command line; any other
+URI is refused. The Collector reads the file
 on every change (`bearertokenauth`) and names `auth.project` in `x-ezgh-project`, which an API
 key requires. No Secret and no restart are needed for rotation.
 

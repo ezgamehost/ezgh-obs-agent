@@ -480,62 +480,77 @@ describe("Pod identity", () => {
     expect(() => render(["--set", "auth.mode=podIdentity,auth.project=project-1"])).toThrow();
   });
 
-  // The script, run by the local sh with a stand-in wget that records its arguments.
+  // The script, run by the local sh with a stand-in nc that records its arguments and request.
   describe("credentials script", () => {
     const key = `ezgh_${"a1B2".repeat(10)}`;
-    function run(uri: string, answer = `{"apiKey": "${key}", "expiresAt": "2026-11-06T12:00:00.000Z", "bot": "bot_x"}`, token = "token-1") {
+    const ok = (body: string) => `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n${body}`;
+    const answer = ok(`{"apiKey": "${key}", "expiresAt": "2026-11-06T12:00:00.000Z", "bot": "bot_x"}`);
+    const script = readFileSync("charts/ezgh-obs-agent/files/fetch-credentials.sh", "utf8");
+
+    test("the ConfigMap carries the script", () => {
+      const cm = render(podIdentity).documents.find((d) => d.metadata?.name === "ezgh-obs-agent-credentials");
+      expect(cm.data["fetch.sh"]).toBe(script);
+    });
+
+    function run(uri: string, response = answer, token = "token-1") {
       const dir = mkdtempSync(join(tmpdir(), "ezgh-credentials-"));
-      const script = render(podIdentity).documents.find((d) => d.metadata?.name === "ezgh-obs-agent-credentials").data["fetch.sh"];
       writeFileSync(join(dir, "fetch.sh"), script);
       writeFileSync(join(dir, "token"), `${token}\n`);
-      writeFileSync(join(dir, "answer"), answer);
+      writeFileSync(join(dir, "answer"), response);
       // A function, not a file on PATH: macOS may stall executing a freshly written file.
-      const result = spawnSync(["sh", "-c", `wget() { printf '%s\\n' "$@" > "${dir}/args"; cat "${dir}/answer"; }; . "${dir}/fetch.sh"`,
+      const result = spawnSync(["sh", "-c", `nc() { printf '%s\\n' "$@" > "${dir}/args"; cat > "${dir}/request"; cat "${dir}/answer"; }; . "${dir}/fetch.sh"`,
         "sh", join(dir, "api-key")], { env: { PATH: process.env.PATH, EZGH_CONTAINER_CREDENTIALS_FULL_URI: uri,
         EZGH_CONTAINER_AUTHORIZATION_TOKEN_FILE: join(dir, "token") } });
       const read = (f: string) => existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : null;
-      const out = { exitCode: result.exitCode, key: read("api-key"), args: read("args") };
+      const out = { exitCode: result.exitCode, key: read("api-key"), args: read("args"), request: read("request") };
       rmSync(dir, { recursive: true, force: true });
       return out;
     }
 
     test.each([
-      "http://169.254.170.23/v1/credentials",
-      "http://169.254.170.23:80/v1/credentials",
-      "http://[fd65:7a67:6800::23]/v1/credentials",
-      "http://[fd65:7a67:6800::23]:8080/v1/credentials",
-      "http://127.0.0.1:9000/creds",
-      "http://localhost/creds",
-      "http://[::1]:9000/creds",
-    ])("fetches from %s with the token", (uri) => {
-      const { exitCode, key: written, args } = run(uri);
+      ["http://169.254.170.23/v1/credentials", "169.254.170.23 80", "/v1/credentials", "169.254.170.23"],
+      ["http://169.254.170.23:80/v1/credentials", "169.254.170.23 80", "/v1/credentials", "169.254.170.23:80"],
+      ["http://[fd65:7a67:6800::23]/v1/credentials", "fd65:7a67:6800::23 80", "/v1/credentials", "[fd65:7a67:6800::23]"],
+      ["http://[fd65:7a67:6800::23]:8080/v1/credentials", "fd65:7a67:6800::23 8080", "/v1/credentials", "[fd65:7a67:6800::23]:8080"],
+      ["http://127.0.0.1:9000/creds?a=1", "127.0.0.1 9000", "/creds?a=1", "127.0.0.1:9000"],
+      ["http://127.0.0.1", "127.0.0.1 80", "/", "127.0.0.1"],
+    ])("fetches %s with the token on stdin, never in argv", (uri, target, path, host) => {
+      const { exitCode, key: written, args, request } = run(uri);
       expect(exitCode).toBe(0);
       expect(written).toBe(key);
-      expect(args).toContain("Authorization: Bearer token-1\n");
-      expect(args).toContain(`${uri}\n`);
+      expect(args).toBe(`-w\n10\n${target.replace(" ", "\n")}\n`);
+      expect(request).toBe(`GET ${path} HTTP/1.0\r\nHost: ${host}\r\nAuthorization: Bearer token-1\r\n\r\n`);
     });
 
     test.each([
       "https://169.254.170.23/v1/credentials",
       "http://169.254.170.23.example.com/",
       "http://169.254.170.23@example.com/",
+      "http://169.254.170.23:80@example.com/",
       "http://example.com/v1/credentials",
       "http://127.0.0.1.nip.io/",
-      "http://localhost:80@example.com/",
+      "http://127.0.0.2/",
+      "http://127.999.0.1/",
+      "http://127.../",
+      "http://localhost/creds",
+      "http://[::1]:9000/creds",
       "http://[fd65:7a67:6800::24]/",
       "http://169.254.170.24/",
       "http://169.254.170.23:/",
+      "http://169.254.170.23/v1/credentials\r\nX-Injected: 1",
+      "http://169.254.170.23/a b",
       "",
-    ])("refuses %s before any request", (uri) => {
+    ])("refuses %j before any request", (uri) => {
       const { exitCode, key: written, args } = run(uri);
       expect(exitCode).not.toBe(0);
       expect(args).toBeNull();
       expect(written).toBeNull();
     });
 
-    test("an answer without a valid key writes nothing", () => {
-      for (const answer of ['{"apiKey": "ezgh_short"}', "not json", '{"error": {"code": "forbidden"}}']) {
-        const result = run("http://169.254.170.23/v1/credentials", answer);
+    test("an answer that isn't a 200 with a valid key writes nothing", () => {
+      for (const response of [ok('{"apiKey": "ezgh_short"}'), ok("not json"), "",
+        `HTTP/1.1 403 Forbidden\r\n\r\n{"apiKey": "${key}"}`, `HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\n\r\n`]) {
+        const result = run("http://169.254.170.23/v1/credentials", response);
         expect(result.exitCode).not.toBe(0);
         expect(result.key).toBeNull();
       }
