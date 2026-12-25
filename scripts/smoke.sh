@@ -19,9 +19,9 @@ cleanup() {
 }
 trap cleanup EXIT
 # Pin real upstream CRDs, without installing Prometheus or the OTel Operator.
-for crd in servicemonitors podmonitors probes scrapeconfigs; do
-  kubectl apply --server-side -f "https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.94.1/example/prometheus-operator-crd/monitoring.coreos.com_${crd}.yaml"
-done
+crds=https://raw.githubusercontent.com/prometheus-operator/prometheus-operator/v0.94.1/example/prometheus-operator-crd/monitoring.coreos.com
+kubectl apply --server-side -f "${crds}_servicemonitors.yaml" -f "${crds}_podmonitors.yaml" \
+  -f "${crds}_probes.yaml" -f "${crds}_scrapeconfigs.yaml"
 kubectl wait --for=condition=Established --timeout=60s crd/servicemonitors.monitoring.coreos.com crd/podmonitors.monitoring.coreos.com crd/probes.monitoring.coreos.com crd/scrapeconfigs.monitoring.coreos.com
 kubectl create namespace ezgh-obs
 kubectl create namespace obs-test
@@ -126,39 +126,17 @@ spec:
 EOF
 kubectl apply -f "$scratch/sink.yaml"
 kubectl apply -f tests/prometheus-monitors.yaml
-kubectl -n obs-test rollout status deployment/sink --timeout=180s
 helm upgrade --install ezgh-obs-agent charts/ezgh-obs-agent --namespace ezgh-obs \
   -f tests/values.yaml --set ezgh.endpoint=https://sink.obs-test.svc \
   --set metrics.kubelet.insecureSkipVerify=true --set metrics.collectionInterval=5s \
   --set clusterState.collectionInterval=5s --set prometheus.collectionInterval=5s \
-  --set 'logs.excludeNamespaces[0]=obs-test' --set otlp.internalTrafficPolicy=Local
-# Trust only the disposable sink CA for this test. Production uses the system CA bundle.
-for workload in daemonset/ezgh-obs-agent deployment/ezgh-obs-agent-cluster; do
-kubectl -n ezgh-obs patch "$workload" --type=strategic --patch '
-spec:
-  template:
-    spec:
-      containers:
-        - name: collector
-          env:
-            - {name: SSL_CERT_FILE, value: /test-ca/ca.crt}
-          volumeMounts:
-            - {name: test-ca, mountPath: /test-ca, readOnly: true}
-      volumes:
-        - name: test-ca
-          configMap: {name: sink-ca}
-'
-done
+  --set 'logs.excludeNamespaces[0]=obs-test' --set otlp.internalTrafficPolicy=Local \
+  --post-renderer scripts/smoke-render.ts
+kubectl -n obs-test rollout status deployment/sink --timeout=180s
 kubectl -n ezgh-obs rollout status daemonset/ezgh-obs-agent --timeout=180s
 kubectl -n ezgh-obs rollout status deployment/ezgh-obs-agent-cluster --timeout=180s
 ready=$(kubectl -n ezgh-obs get daemonset ezgh-obs-agent -o jsonpath='{.status.numberReady}')
 [[ "$ready" == 2 ]]
-# Cluster state is watching now: things that make events. Scaling smoke-web (ScalingReplicaSet,
-# Normal) also gives the Deployment two pods; an image that can't be pulled gives Warnings and a
-# container status reason.
-sleep 5
-kubectl -n default scale deployment/smoke-web --replicas=2
-kubectl -n default run smoke-broken --image=registry.invalid/ezgh/missing:0 --restart=Never
 # Push one trace through the in-cluster OTLP Service (logs/metrics come from the nodes).
 kubectl run smoke-trace --namespace obs-test --image=curlimages/curl:8.12.1 --restart=Never --command -- \
   curl --fail --retry 5 --retry-connrefused \
@@ -172,6 +150,12 @@ kubectl -n obs-test create job smoke-job --image=curlimages/curl:8.12.1 -- sh -c
   -H 'Content-Type: application/json' \
   --data '{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"unknown_service:curl"}}]},"scopeSpans":[{"spans":[{"traceId":"0123456789abcdef0123456789abcdee","spanId":"0123456789abcdee","name":"ezgh-smoke-job-span","startTimeUnixNano":"1791590400000000000","endTimeUnixNano":"1791590400001000000"}]}]}]}' \
   http://ezgh-obs-agent.ezgh-obs.svc:4318/v1/traces
+# Cluster state is watching now: things that make events. Scaling smoke-web (ScalingReplicaSet,
+# Normal) also gives the Deployment two pods; an image that can't be pulled gives Warnings and a
+# container status reason.
+sleep 5
+kubectl -n default scale deployment/smoke-web --replicas=2
+kubectl -n default run smoke-broken --image=registry.invalid/ezgh/missing:0 --restart=Never
 expected=(
   'ezgh-smoke-log' 'ezgh-smoke-span' 'k8s.node.cpu'
   'Str(ezgh-obs-agent-worker)' 'Str(ezgh-obs-agent-worker2)'
@@ -189,7 +173,6 @@ missing() {
 # The sink's debug output is large enough for the kubelet to rotate its log during the test, and
 # kubectl logs reads only the current file: keep everything seen so far, appending what's new.
 kubectl -n obs-test logs deployment/sink > "$scratch/received.log"
-# Self-telemetry is sent every 60 s, so allow a few minutes.
 for _ in $(seq 1 120); do
   kubectl -n obs-test logs deployment/sink --since=10s >> "$scratch/received.log"
   if [[ -z "$(missing)" ]]; then
@@ -202,9 +185,8 @@ for _ in $(seq 1 120); do
       echo "$deprecations" >&2
       exit 1
     fi
-    kubectl -n ezgh-obs rollout restart daemonset/ezgh-obs-agent
+    kubectl -n ezgh-obs rollout restart daemonset/ezgh-obs-agent deployment/ezgh-obs-agent-cluster
     kubectl -n ezgh-obs rollout status daemonset/ezgh-obs-agent --timeout=180s
-    kubectl -n ezgh-obs rollout restart deployment/ezgh-obs-agent-cluster
     kubectl -n ezgh-obs rollout status deployment/ezgh-obs-agent-cluster --timeout=180s
     echo 'PASS: two agents, container logs, kubelet metrics, Kubernetes labels, cluster state, events, self-telemetry, application traces, workload service names, Prometheus ServiceMonitor/PodMonitor/ScrapeConfig discovery and relabeling, TLS export, no deprecation warnings, rolling restart'
     exit 0
