@@ -6,6 +6,10 @@ if [[ "$(kubectl config current-context)" != "kind-ezgh-obs-agent" ]]; then
   echo 'Refusing to run: current context must be kind-ezgh-obs-agent' >&2
   exit 1
 fi
+if [[ "$(helm version --short)" != v3.* ]]; then
+  echo 'Refusing to run: needs Helm 3 (Helm 4 takes only plugins as --post-renderer)' >&2
+  exit 1
+fi
 scratch=$(mktemp -d)
 cleanup() {
   result=$?
